@@ -1,0 +1,200 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Bruno Cut — editor de vídeo</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      font-family: Inter, ui-sans-serif, system-ui, sans-serif;
+      background: #101114;
+      color: #f3f4f6;
+      font-synthesis: none;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; min-height: 100vh; }
+    main { width: min(940px, calc(100% - 32px)); margin: 52px auto; }
+    .eyebrow { color: #a78bfa; font-size: 13px; font-weight: 700; letter-spacing: .12em; text-transform: uppercase; }
+    h1 { margin: 10px 0; font-size: clamp(30px, 6vw, 48px); letter-spacing: -.04em; }
+    .intro { color: #a1a1aa; margin: 0 0 28px; line-height: 1.6; }
+    .card { padding: 24px; border: 1px solid #2b2c33; border-radius: 16px; background: #191a20; }
+    .picker { display: block; padding: 20px; border: 1px dashed #555460; border-radius: 12px; text-align: center; cursor: pointer; color: #d4d4d8; }
+    .picker:hover { border-color: #a78bfa; }
+    input[type=file] { display: block; width: 100%; margin-top: 12px; color: #a1a1aa; }
+    video { display: none; width: 100%; max-height: 480px; margin-top: 20px; border-radius: 10px; background: #09090b; }
+    .times { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; margin-top: 20px; }
+    .times label { color: #d4d4d8; font-size: 14px; }
+    .times input { display: block; width: 100%; margin-top: 8px; padding: 11px 12px; border: 1px solid #3f3f46; border-radius: 8px; background: #101114; color: white; font: inherit; }
+    .actions { display: flex; flex-wrap: wrap; gap: 12px; }
+    button, .download { display: inline-block; margin-top: 20px; padding: 12px 18px; border: 0; border-radius: 9px; background: #8b5cf6; color: white; font: inherit; font-weight: 700; text-decoration: none; cursor: pointer; }
+    button:hover, .download:hover { background: #7c3aed; }
+    #export { background: #3f3f46; }
+    #export:hover { background: #52525b; }
+    button:disabled { opacity: .6; cursor: wait; }
+    #status { min-height: 24px; margin: 16px 0 0; color: #a1a1aa; white-space: pre-wrap; overflow-wrap: anywhere; }
+    #status.error { color: #fca5a5; }
+    .hint { margin: 16px 0 0; color: #71717a; font-size: 13px; line-height: 1.5; }
+    @media (max-width: 560px) { main { margin: 28px auto; } .card { padding: 16px; } .times { grid-template-columns: 1fr; } }
+  </style>
+</head>
+<body>
+  <main>
+    <div class="eyebrow">Editor de vídeo</div>
+    <h1>Bruno Cut</h1>
+    <p class="intro">Envie o vídeo bruto e deixe a edição automática cuidar dos cortes, da voz e das legendas.</p>
+    <section class="card">
+      <label class="picker" for="video-file">Escolha o vídeo bruto (até 250 MB)
+        <input id="video-file" type="file" accept="video/*">
+      </label>
+      <video id="preview" controls></video>
+      <div class="times">
+        <label>Início (segundos)
+          <input id="start" type="number" min="0" step="0.1" value="0" disabled>
+        </label>
+        <label>Fim (segundos)
+          <input id="end" type="number" min="0.1" step="0.1" disabled>
+        </label>
+      </div>
+      <div class="actions">
+        <button id="auto-edit" disabled>Editar automaticamente</button>
+        <button id="export" disabled>Fazer corte manual</button>
+      </div>
+      <p id="status" role="status" aria-live="polite"></p>
+      <p class="hint">A edição roda localmente: remove pausas longas, limpa e nivela a voz e queima legendas no vídeo. A primeira edição baixa o modelo Whisper.</p>
+    </section>
+  </main>
+  <script>
+    const fileInput = document.querySelector("#video-file");
+    const preview = document.querySelector("#preview");
+    const startInput = document.querySelector("#start");
+    const endInput = document.querySelector("#end");
+    const autoEditButton = document.querySelector("#auto-edit");
+    const exportButton = document.querySelector("#export");
+    const status = document.querySelector("#status");
+    let previewUrl;
+    let previewRequest = 0;
+    let usingConvertedPreview = false;
+
+    fileInput.addEventListener("change", () => {
+      const requestId = ++previewRequest;
+      const file = fileInput.files[0];
+      status.textContent = "";
+      status.className = "";
+      exportButton.disabled = true;
+      autoEditButton.disabled = true;
+      startInput.disabled = true;
+      endInput.disabled = true;
+      usingConvertedPreview = false;
+      if (!file) {
+        preview.pause();
+        preview.removeAttribute("src");
+        preview.load();
+        preview.style.display = "none";
+        return;
+      }
+      if (previewUrl) URL.revokeObjectURL(previewUrl);
+      previewUrl = URL.createObjectURL(file);
+      preview.src = previewUrl;
+      preview.style.display = "block";
+      preview.onloadedmetadata = () => {
+        if (requestId !== previewRequest) return;
+        startInput.value = "0";
+        endInput.value = preview.duration.toFixed(1);
+        endInput.max = preview.duration;
+        startInput.max = preview.duration;
+        startInput.disabled = false;
+        endInput.disabled = false;
+        autoEditButton.disabled = false;
+        exportButton.disabled = false;
+      };
+      preview.onerror = () => {
+        if (requestId !== previewRequest || usingConvertedPreview) {
+          if (requestId === previewRequest) {
+            showError("Não foi possível gerar uma prévia. Confira se o FFmpeg está instalado.");
+          }
+          return;
+        }
+        convertPreview(file, requestId);
+      };
+    });
+
+    async function convertPreview(file, requestId) {
+      usingConvertedPreview = true;
+      exportButton.disabled = true;
+      status.className = "";
+      status.textContent = "Este formato não toca direto no navegador. Preparando uma prévia compatível...";
+      try {
+        const form = new FormData();
+        form.append("video", file);
+        const response = await fetch("/api/preview", { method: "POST", body: form });
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.error || "Não foi possível converter a prévia.");
+        if (requestId !== previewRequest) return;
+        preview.src = result.preview_url;
+        preview.load();
+      } catch (error) {
+        if (requestId === previewRequest) showError(error.message);
+      }
+    }
+
+    function showError(message) {
+      status.textContent = message;
+      status.className = "error";
+    }
+
+    autoEditButton.addEventListener("click", async () => {
+      const file = fileInput.files[0];
+      if (!file) return showError("Escolha um vídeo primeiro.");
+      const form = new FormData();
+      form.append("video", file);
+      await processVideo("/api/auto-edit", form, true);
+    });
+
+    exportButton.addEventListener("click", async () => {
+      const file = fileInput.files[0];
+      const start = Number(startInput.value);
+      const end = Number(endInput.value);
+      if (!file) return showError("Escolha um vídeo primeiro.");
+      if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || end <= start) {
+        return showError("Confira os tempos: o fim precisa ser maior que o início.");
+      }
+      if (end > preview.duration) return showError("O fim do trecho passa da duração do vídeo.");
+
+      const form = new FormData();
+      form.append("video", file);
+      form.append("start", String(start));
+      form.append("end", String(end));
+      await processVideo("/api/export", form, false);
+    });
+
+    async function processVideo(endpoint, form, automatic) {
+      autoEditButton.disabled = true;
+      exportButton.disabled = true;
+      status.className = "";
+      status.textContent = automatic
+        ? "Analisando as pausas, transcrevendo a fala e editando o vídeo. Isso pode levar alguns minutos; na primeira execução, o Whisper também será baixado."
+        : "Exportando o trecho... isso pode levar alguns minutos.";
+      try {
+        const response = await fetch(endpoint, { method: "POST", body: form });
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.error || "Erro ao processar o vídeo.");
+        status.textContent = automatic
+          ? `Edição concluída: ${result.silence_count} pausas longas analisadas e ${result.caption_count} legendas adicionadas. `
+          : "Exportação concluída. ";
+        const link = document.createElement("a");
+        link.className = "download";
+        link.href = result.download_url;
+        link.textContent = "Baixar vídeo MP4";
+        status.append(link);
+      } catch (error) {
+        showError(error.message);
+      } finally {
+        const canEdit = fileInput.files.length > 0 && !startInput.disabled;
+        autoEditButton.disabled = !canEdit;
+        exportButton.disabled = !canEdit;
+      }
+    }
+  </script>
+</body>
+</html>
